@@ -29,6 +29,21 @@ const camera = new THREE.PerspectiveCamera(
 
 camera.position.set(8, 12, 24);
 
+const playerRig = new THREE.Group();
+scene.add(playerRig);
+playerRig.add(camera);
+
+const desktopPosition = new THREE.Vector3();
+const desktopQuaternion = new THREE.Quaternion();
+const desktopTarget = new THREE.Vector3();
+
+let currentIsland = new THREE.Vector3(0, 0, 0);
+
+const moveSpeed = 2.5;
+const islandRadius = 4.1;
+
+let snapTurnReady = true;
+
 // Renderer
 const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.xr.enabled = true;
@@ -320,6 +335,8 @@ renderer.domElement.addEventListener('pointermove', (event) => {
 });
 
 renderer.domElement.addEventListener('click', (event) => {
+  if (renderer.xr.isPresenting) return;
+
   const portal = getPortal(event);
 
   if (!portal) return;
@@ -338,32 +355,315 @@ renderer.domElement.addEventListener('click', (event) => {
   console.log('Teleport successful!');
 });
 
+// ==========================================
+// META QUEST 2 - WEBXR CONTROLS
+// ==========================================
+
+const xrRaycaster = new THREE.Raycaster();
+
+const controllerRotation = new THREE.Matrix4();
+
+const headPosition = new THREE.Vector3();
+const forward = new THREE.Vector3();
+const right = new THREE.Vector3();
+const movement = new THREE.Vector3();
+
+renderer.xr.setReferenceSpaceType('local-floor');
+
+// Move player to an island
+function teleportVR(destination) {
+  currentIsland.copy(destination);
+
+  const xrCamera = renderer.xr.getCamera();
+
+  xrCamera.getWorldPosition(headPosition);
+
+  playerRig.position.x +=
+    destination.x - headPosition.x;
+
+  playerRig.position.z +=
+    destination.z + 1.5 - headPosition.z;
+
+  playerRig.position.y = destination.y + 0.3;
+
+  playerRig.updateMatrixWorld(true);
+}
+
+// Create VR controllers
+function createVRController(index) {
+  const controller = renderer.xr.getController(index);
+
+  const geometry = new THREE.BufferGeometry()
+    .setFromPoints([
+      new THREE.Vector3(0, 0, 0),
+      new THREE.Vector3(0, 0, -1)
+    ]);
+
+  const material = new THREE.LineBasicMaterial({
+    color: 0x00ffff
+  });
+
+  const laser = new THREE.Line(geometry, material);
+
+  laser.name = 'laser';
+  laser.scale.z = 20;
+
+  controller.add(laser);
+
+  controller.addEventListener('select', () => {
+
+    controller.updateWorldMatrix(true, false);
+
+    controllerRotation.identity()
+      .extractRotation(controller.matrixWorld);
+
+    xrRaycaster.ray.origin.setFromMatrixPosition(
+      controller.matrixWorld
+    );
+
+    xrRaycaster.ray.direction
+      .set(0, 0, -1)
+      .applyMatrix4(controllerRotation)
+      .normalize();
+
+    const hits = xrRaycaster.intersectObjects(
+      portals,
+      true
+    );
+
+    if (hits.length === 0) return;
+
+    let object = hits[0].object;
+
+    while (object && !object.userData.destination) {
+      object = object.parent;
+    }
+
+    if (object) {
+      teleportVR(object.userData.destination);
+      console.log('VR Teleport successful!');
+    }
+  });
+
+  playerRig.add(controller);
+
+  return controller;
+}
+
+const controller1 = createVRController(0);
+const controller2 = createVRController(1);
+
+// Read joystick values
+function readJoystick(gamepad) {
+  if (!gamepad) return { x: 0, y: 0 };
+
+  const axes = gamepad.axes;
+
+  const x = axes.length >= 4
+    ? axes[2]
+    : (axes[0] || 0);
+
+  const y = axes.length >= 4
+    ? axes[3]
+    : (axes[1] || 0);
+
+  return {
+    x: Math.abs(x) > 0.15 ? x : 0,
+    y: Math.abs(y) > 0.15 ? y : 0
+  };
+}
+
+// VR movement
+function updateVRMovement(delta) {
+
+  const session = renderer.xr.getSession();
+
+  if (!session) return;
+
+  const xrCamera = renderer.xr.getCamera();
+
+  xrCamera.getWorldPosition(headPosition);
+  xrCamera.getWorldDirection(forward);
+
+  forward.y = 0;
+  forward.normalize();
+
+  right.crossVectors(
+    forward,
+    new THREE.Vector3(0, 1, 0)
+  ).normalize();
+
+  for (const source of session.inputSources) {
+
+    if (!source.gamepad) continue;
+
+    const joystick = readJoystick(source.gamepad);
+
+    // Left controller: walking
+    if (source.handedness === 'left') {
+
+      movement.set(0, 0, 0);
+
+      movement.addScaledVector(
+        forward,
+        -joystick.y
+      );
+
+      movement.addScaledVector(
+        right,
+        joystick.x
+      );
+
+      if (movement.length() > 1) {
+        movement.normalize();
+      }
+
+      movement.multiplyScalar(moveSpeed * delta);
+
+      const nextX = headPosition.x + movement.x;
+      const nextZ = headPosition.z + movement.z;
+
+      const distance = Math.hypot(
+        nextX - currentIsland.x,
+        nextZ - currentIsland.z
+      );
+
+      // Prevent walking off the island
+      if (distance <= islandRadius) {
+
+        playerRig.position.x += movement.x;
+        playerRig.position.z += movement.z;
+
+      }
+    }
+
+    // Right controller: snap turning
+    if (source.handedness === 'right') {
+
+      if (
+        Math.abs(joystick.x) > 0.7 &&
+        snapTurnReady
+      ) {
+
+        const angle =
+          -Math.sign(joystick.x) * Math.PI / 6;
+
+        const pivot = headPosition.clone();
+
+        const offset = playerRig.position
+          .clone()
+          .sub(pivot);
+
+        offset.applyAxisAngle(
+          new THREE.Vector3(0, 1, 0),
+          angle
+        );
+
+        playerRig.position.copy(
+          pivot.add(offset)
+        );
+
+        playerRig.rotation.y += angle;
+
+        snapTurnReady = false;
+      }
+
+      if (Math.abs(joystick.x) < 0.3) {
+        snapTurnReady = true;
+      }
+    }
+  }
+
+  playerRig.updateMatrixWorld(true);
+}
+
+// Enter VR
+renderer.xr.addEventListener('sessionstart', () => {
+
+  desktopPosition.copy(camera.position);
+  desktopQuaternion.copy(camera.quaternion);
+  desktopTarget.copy(controls.target);
+
+  controls.enabled = false;
+
+  camera.position.set(0, 0, 0);
+  camera.quaternion.identity();
+
+  playerRig.rotation.set(0, 0, 0);
+
+  currentIsland.set(0, 0, 0);
+
+  playerRig.position.set(0, 0.3, 1.5);
+
+  playerRig.updateMatrixWorld(true);
+
+  snapTurnReady = true;
+
+  console.log('Meta Quest VR started');
+});
+
+// Exit VR
+renderer.xr.addEventListener('sessionend', () => {
+
+  playerRig.position.set(0, 0, 0);
+  playerRig.rotation.set(0, 0, 0);
+
+  camera.position.copy(desktopPosition);
+  camera.quaternion.copy(desktopQuaternion);
+
+  controls.target.copy(desktopTarget);
+  controls.enabled = true;
+  controls.update();
+
+  console.log('VR session ended');
+});
+
 const clock = new THREE.Clock();
 let accumulator = 0;
 const timeStep = 1 / 60;
 
 function animate() {
-  accumulator += Math.min(clock.getDelta(), 0.1);
 
+  const delta = Math.min(clock.getDelta(), 0.1);
+
+  accumulator += delta;
+
+  // Rapier Physics
   while (accumulator >= timeStep) {
     world.step();
     accumulator -= timeStep;
   }
 
+  // Update physics objects
   physicsObjects.forEach(({ mesh, body }) => {
+
     mesh.position.copy(body.translation());
     mesh.quaternion.copy(body.rotation());
+
   });
 
+  // Animate portals
   portals.forEach((portal, index) => {
+
     const scale = 1 + Math.sin(
       performance.now() * 0.003 + index
     ) * 0.08;
 
     portal.scale.setScalar(scale);
+
   });
 
-  controls.update();
+  // VR or desktop controls
+  if (renderer.xr.isPresenting) {
+
+    updateVRMovement(delta);
+
+  } else {
+
+    controls.update();
+
+  }
+
   renderer.render(scene, camera);
 }
 
