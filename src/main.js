@@ -1,6 +1,7 @@
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
 import RAPIER from '@dimforge/rapier3d-compat';
 import './style.css';
 
@@ -30,6 +31,8 @@ camera.position.set(8, 12, 24);
 
 // Renderer
 const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.xr.enabled = true;
+document.body.appendChild(VRButton.createButton(renderer));
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 document.body.appendChild(renderer.domElement);
@@ -340,8 +343,6 @@ let accumulator = 0;
 const timeStep = 1 / 60;
 
 function animate() {
-  requestAnimationFrame(animate);
-
   accumulator += Math.min(clock.getDelta(), 0.1);
 
   while (accumulator >= timeStep) {
@@ -373,7 +374,7 @@ scene.traverse((object) => {
   }
 });
 
-animate();
+renderer.setAnimationLoop(animate);
 
 // Window resize
 window.addEventListener('resize', () => {
